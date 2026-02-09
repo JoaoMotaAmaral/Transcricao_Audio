@@ -1,0 +1,5 @@
+node_modules
+uploads
+chunks
+.env
+diagnostic.js

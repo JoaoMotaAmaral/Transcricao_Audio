@@ -1,0 +1,505 @@
+openapi: 3.0.3
+info:
+  title: API de Transcrição de Áudio com Groq
+  version: 1.0.0
+  description: |
+    API para transcrição de arquivos de áudio e vídeo utilizando a Groq AI, com sistema de fila Redis/BullMQ para processamento assíncrono.
+    
+    ## Funcionalidades Principais
+    - Upload e processamento de arquivos de áudio/vídeo
+    - Divisão automática de arquivos grandes em chunks
+    - Sistema de fila para processamento em alta demanda
+    - Transcrição gratuita via Groq AI
+    - Notificações via webhook (N8N)
+    - Aceleração de áudio em 2x para otimização
+    
+    ## Fluxo de Processamento
+    1. Cliente envia arquivo de áudio/vídeo
+    2. API converte para FLAC e divide em chunks se necessário
+    3. Job é adicionado à fila Redis
+    4. Worker processa os chunks via Groq
+    5. Resultado é salvo no Redis
+    6. Cliente consulta status/resultado via endpoint GET
+    
+  contact:
+    name: Suporte API
+    email: suporte@exemplo.com
+  license:
+    name: MIT
+    url: https://opensource.org/licenses/MIT
+
+servers:
+  - url: http://localhost:3000
+    description: Servidor de Desenvolvimento
+  - url: http://147.93.35.157:3101
+    description: Servidor de Produção (Coolify)
+
+tags:
+  - name: Upload
+    description: Endpoints para upload e processamento de áudio
+  - name: Status
+    description: Endpoints para consulta de status e resultados
+  - name: Monitoramento
+    description: Endpoints para monitoramento e estatísticas
+  - name: Arquivos
+    description: Endpoints para acesso aos arquivos processados
+
+paths:
+  /health:
+    get:
+      tags:
+        - Monitoramento
+      summary: Verifica saúde da API
+      description: Endpoint para verificar se a API está operacional e se a conexão com Redis está ativa
+      operationId: healthCheck
+      responses:
+        '200':
+          description: API operacional
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  status:
+                    type: string
+                    enum: [ok]
+                    example: ok
+                  redis:
+                    type: string
+                    enum: [connected, disconnected]
+                    example: connected
+              examples:
+                healthy:
+                  value:
+                    status: ok
+                    redis: connected
+        '503':
+          description: Serviço indisponível
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  status:
+                    type: string
+                    enum: [error]
+                  redis:
+                    type: string
+                    enum: [disconnected]
+              examples:
+                unhealthy:
+                  value:
+                    status: error
+                    redis: disconnected
+
+  /split-audio:
+    post:
+      tags:
+        - Upload
+      summary: Upload e processamento de áudio
+      description: |
+        Recebe um arquivo de áudio ou vídeo, converte para FLAC, divide em chunks se necessário 
+        e envia para fila de transcrição. O áudio é acelerado em 2x durante o processamento.
+        
+        ### Limitações:
+        - Tamanho máximo: 100MB
+        - Formatos aceitos: Qualquer formato suportado pelo FFmpeg
+        - Chunks de até 25MB cada
+      operationId: splitAudio
+      requestBody:
+        required: true
+        content:
+          multipart/form-data:
+            schema:
+              type: object
+              required:
+                - audio
+              properties:
+                audio:
+                  type: string
+                  format: binary
+                  description: Arquivo de áudio ou vídeo para transcrição
+            encoding:
+              audio:
+                contentType: audio/*, video/*
+      responses:
+        '200':
+          description: Arquivo processado com sucesso
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SplitAudioResponse'
+              examples:
+                success:
+                  value:
+                    success: true
+                    requestId: "550e8400-e29b-41d4-a716-446655440000"
+                    message: "Áudio processado e enviado para transcrição"
+                    parts: 3
+                    urls:
+                      - "http://localhost:3000/chunks/550e8400-e29b-41d4-a716-446655440000/original-part001.flac"
+                      - "http://localhost:3000/chunks/550e8400-e29b-41d4-a716-446655440000/original-part002.flac"
+                      - "http://localhost:3000/chunks/550e8400-e29b-41d4-a716-446655440000/original-part003.flac"
+                    debug:
+                      version: "2025-07-29-fixed"
+                      timestamp: "2025-08-05T10:30:00.000Z"
+        '400':
+          description: Requisição inválida
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+              examples:
+                noFile:
+                  value:
+                    error: "Arquivo ausente ou ID inválido."
+                fileTooLarge:
+                  value:
+                    error: "FILE_TOO_LARGE"
+                    message: "Arquivo muito grande (máximo 100MB)"
+        '500':
+          description: Erro interno do servidor
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+              examples:
+                processingError:
+                  value:
+                    error: "PROCESSING_ERROR"
+                    message: "Erro ao processar o arquivo"
+                internalError:
+                  value:
+                    error: "INTERNAL_SERVER_ERROR"
+                    message: "Erro interno do servidor"
+
+  /status/{requestId}:
+    get:
+      tags:
+        - Status
+      summary: Consulta status da transcrição
+      description: |
+        Retorna o status atual da transcrição e o texto transcrito quando concluído.
+        
+        ### Estados possíveis:
+        - **pending**: Job na fila aguardando processamento
+        - **processing**: Job sendo processado
+        - **completed**: Transcrição concluída com sucesso
+        - **error**: Erro durante o processamento
+      operationId: getStatus
+      parameters:
+        - name: requestId
+          in: path
+          required: true
+          description: ID único retornado pelo endpoint /split-audio
+          schema:
+            type: string
+            format: uuid
+            example: "550e8400-e29b-41d4-a716-446655440000"
+      responses:
+        '200':
+          description: Status recuperado com sucesso
+          content:
+            application/json:
+              schema:
+                oneOf:
+                  - $ref: '#/components/schemas/StatusPending'
+                  - $ref: '#/components/schemas/StatusProcessing'
+                  - $ref: '#/components/schemas/StatusCompleted'
+                  - $ref: '#/components/schemas/StatusError'
+              examples:
+                pending:
+                  value:
+                    requestId: "550e8400-e29b-41d4-a716-446655440000"
+                    status: "pending"
+                    timestamp: "2025-08-05T10:30:00.000Z"
+                processing:
+                  value:
+                    requestId: "550e8400-e29b-41d4-a716-446655440000"
+                    status: "processing"
+                    timestamp: "2025-08-05T10:31:00.000Z"
+                completed:
+                  value:
+                    requestId: "550e8400-e29b-41d4-a716-446655440000"
+                    status: "completed"
+                    text: "Esta é a transcrição completa do áudio processado..."
+                    length: 1234
+                    timestamp: "2025-08-05T10:35:00.000Z"
+                error:
+                  value:
+                    requestId: "550e8400-e29b-41d4-a716-446655440000"
+                    status: "error"
+                    error:
+                      code: "TRANSCRIPTION_FAILED"
+                      message: "Falha ao transcrever o áudio"
+                    timestamp: "2025-08-05T10:32:00.000Z"
+        '500':
+          description: Erro ao verificar status
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+
+  /queue/stats:
+    get:
+      tags:
+        - Monitoramento
+      summary: Estatísticas da fila
+      description: Retorna estatísticas sobre os jobs na fila de processamento
+      operationId: queueStats
+      responses:
+        '200':
+          description: Estatísticas recuperadas com sucesso
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/QueueStats'
+              examples:
+                stats:
+                  value:
+                    queue:
+                      waiting: 5
+                      active: 2
+                      completed: 150
+                      failed: 3
+                    timestamp: "2025-08-05T10:30:00.000Z"
+        '500':
+          description: Falha ao obter estatísticas
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+
+  /chunks/{requestId}/{filename}:
+    get:
+      tags:
+        - Arquivos
+      summary: Download de chunk de áudio
+      description: Permite download dos chunks de áudio gerados durante o processamento
+      operationId: downloadChunk
+      parameters:
+        - name: requestId
+          in: path
+          required: true
+          description: ID da requisição
+          schema:
+            type: string
+            format: uuid
+        - name: filename
+          in: path
+          required: true
+          description: Nome do arquivo chunk
+          schema:
+            type: string
+            example: "original-part001.flac"
+      responses:
+        '200':
+          description: Arquivo chunk
+          content:
+            audio/flac:
+              schema:
+                type: string
+                format: binary
+        '404':
+          description: Arquivo não encontrado
+
+components:
+  schemas:
+    SplitAudioResponse:
+      type: object
+      required:
+        - success
+        - requestId
+        - message
+        - parts
+        - urls
+      properties:
+        success:
+          type: boolean
+          description: Indica se o processamento foi bem-sucedido
+        requestId:
+          type: string
+          format: uuid
+          description: ID único para rastreamento da transcrição
+        message:
+          type: string
+          description: Mensagem descritiva do resultado
+        parts:
+          type: integer
+          description: Número de chunks criados
+          minimum: 1
+        urls:
+          type: array
+          description: URLs para download dos chunks gerados
+          items:
+            type: string
+            format: uri
+        debug:
+          type: object
+          description: Informações de debug (apenas em desenvolvimento)
+          properties:
+            version:
+              type: string
+            timestamp:
+              type: string
+              format: date-time
+
+    StatusPending:
+      type: object
+      required:
+        - requestId
+        - status
+        - timestamp
+      properties:
+        requestId:
+          type: string
+          format: uuid
+        status:
+          type: string
+          enum: [pending]
+        timestamp:
+          type: string
+          format: date-time
+
+    StatusProcessing:
+      type: object
+      required:
+        - requestId
+        - status
+        - timestamp
+      properties:
+        requestId:
+          type: string
+          format: uuid
+        status:
+          type: string
+          enum: [processing]
+        timestamp:
+          type: string
+          format: date-time
+
+    StatusCompleted:
+      type: object
+      required:
+        - requestId
+        - status
+        - text
+        - length
+        - timestamp
+      properties:
+        requestId:
+          type: string
+          format: uuid
+        status:
+          type: string
+          enum: [completed]
+        text:
+          type: string
+          description: Texto transcrito completo
+        length:
+          type: integer
+          description: Comprimento do texto em caracteres
+        timestamp:
+          type: string
+          format: date-time
+
+    StatusError:
+      type: object
+      required:
+        - requestId
+        - status
+        - error
+        - timestamp
+      properties:
+        requestId:
+          type: string
+          format: uuid
+        status:
+          type: string
+          enum: [error]
+        error:
+          type: object
+          properties:
+            code:
+              type: string
+              description: Código do erro
+            message:
+              type: string
+              description: Descrição do erro
+        timestamp:
+          type: string
+          format: date-time
+
+    QueueStats:
+      type: object
+      required:
+        - queue
+        - timestamp
+      properties:
+        queue:
+          type: object
+          properties:
+            waiting:
+              type: integer
+              description: Jobs aguardando processamento
+            active:
+              type: integer
+              description: Jobs sendo processados
+            completed:
+              type: integer
+              description: Jobs concluídos
+            failed:
+              type: integer
+              description: Jobs que falharam
+        timestamp:
+          type: string
+          format: date-time
+
+    ErrorResponse:
+      type: object
+      required:
+        - error
+        - message
+      properties:
+        error:
+          type: string
+          description: Código ou tipo do erro
+        message:
+          type: string
+          description: Descrição detalhada do erro
+
+  securitySchemes:
+    # Adicione esquemas de segurança se necessário
+    ApiKeyAuth:
+      type: apiKey
+      in: header
+      name: X-API-Key
+      description: Chave de API para autenticação (se implementada)
+
+# Exemplos de uso com cURL
+x-code-samples:
+  - lang: 'cURL'
+    label: 'Upload de áudio'
+    source: |
+      curl -X POST http://localhost:3000/split-audio \
+        -H "Content-Type: multipart/form-data" \
+        -F "audio=@/caminho/para/arquivo.mp3"
+  
+  - lang: 'cURL'
+    label: 'Verificar status'
+    source: |
+      curl -X GET http://localhost:3000/status/550e8400-e29b-41d4-a716-446655440000
+  
+  - lang: 'JavaScript'
+    label: 'Upload com Fetch API'
+    source: |
+      const formData = new FormData();
+      formData.append('audio', audioFile);
+      
+      const response = await fetch('http://localhost:3000/split-audio', {
+        method: 'POST',
+        body: formData
+      });
+      
+      const result = await response.json();
+      console.log('Request ID:', result.requestId);

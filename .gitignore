@@ -1,0 +1,19 @@
+# Variáveis de ambiente sensíveis
+.env
+.env.local
+.env.production
+
+# Dependências
+node_modules/
+
+# Diretórios temporários de processamento
+uploads/
+chunks/
+
+# Logs
+*.log
+npm-debug.log*
+
+# Arquivos de sistema
+.DS_Store
+Thumbs.db
